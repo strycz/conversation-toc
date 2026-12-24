@@ -10,7 +10,9 @@ import sys
 import termios
 import tty
 from datetime import datetime
-from typing import Any
+from typing import Any, Optional
+
+import claude_code
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 AGY_PROMPT_RE = re.compile(r"^(?:\x1b\[0m)?\x1b\[1m\x1b\[38;5;4m>\s+(.+?)(?:\x1b\[0m)?$")
@@ -114,7 +116,8 @@ def extract_prompts(ansi_lines: list[str]) -> list[dict[str, Any]]:
         m = FALLBACK_PROMPT_RE.match(plain)
         if m:
             text = m.group(1).strip()
-            if text:
+            # Claude Code's agent picker ("❯ ⏺ main") is not a question
+            if text and not text.startswith("⏺"):
                 prompts.append({"line_idx": idx, "text": text})
 
     return prompts
@@ -250,8 +253,11 @@ class SidebarApp:
         self.scroll_top = 0
         self.status_msg = "Ready. [j/k] scroll | [q] close"
         self.should_quit = False
+        self.pending_jump = False
         self.plugin_id = os.environ.get("HERDR_PLUGIN_ID", "conversation-toc")
         self._last_layout_sig: tuple[Any, ...] = ()
+        self.transcript: Optional[claude_code.Transcript] = None  # set for fullscreen Claude Code
+        self.nav = claude_code.Navigator(target_pane_id, socket_call)
 
     def ensure_docked_to_target(self) -> None:
         """Keep this TOC sidebar glued directly to the right edge of its target pane."""
@@ -358,6 +364,11 @@ class SidebarApp:
             viewport_rows = int(scroll.get("viewport_rows", 40))
             total_rows = max(viewport_rows, max_offset + viewport_rows)
 
+            path = claude_code.find_transcript({**pane_info, "pane_id": self.target_pane_id}, self.herdr) if max_offset == 0 else None
+            if path:
+                return self.refresh_from_transcript(path)
+            self.transcript = None
+
             read_out = subprocess.check_output(
                 [self.herdr, "pane", "read", self.target_pane_id, "--source", "recent", "--lines", str(total_rows), "--ansi"],
                 text=True,
@@ -420,6 +431,38 @@ class SidebarApp:
                 return False
             self.status_msg = f"Refresh err: {err_msg[:30]}"
             return False
+
+    def refresh_from_transcript(self, path: str) -> bool:
+        if self.transcript is None or self.transcript.path != path:
+            self.transcript = claude_code.Transcript(path)
+            self.nav.at = None
+            self.items = []
+        self.transcript.update()
+        questions = self.transcript.questions
+        if self.items and len(self.items) == len(questions) + 1:
+            return False
+        follow = not self.items or self.selected_idx == len(self.items) - 1  # stay on the live bottom entry
+        self.items = [{**q, "num": i + 1, "offset": 0, "line_idx": 0} for i, q in enumerate(questions)]
+        self.items.append({
+            "num": 0, "offset": 0, "text": "Live conversation bottom", "is_cmd": False,
+            "date_str": "", "time_str": "", "is_bottom": True, "line_idx": 0,
+        })
+        self.selected_idx = len(self.items) - 1 if follow else min(self.selected_idx, len(self.items) - 1)
+        return True
+
+    def jump_in_claude(self, item: dict[str, Any]) -> None:
+        assert self.transcript is not None
+        if item.get("is_bottom"):
+            self.nav.go_bottom()
+            self.status_msg = "✓ Back at the prompt"
+            return
+        result = self.nav.go(self.transcript.questions, item["num"] - 1)
+        self.status_msg = {
+            "ok": f"✓ #{item['num']:02d} (Ctrl+o in chat: back to prompt)",
+            "near": f"≈ Closest place to #{item['num']:02d}",
+            "unreachable": f"#{item['num']:02d} is compacted: read it in the popup",
+            "no-mode": "Claude Code did not open its transcript view",
+        }[result]
 
     def render(self) -> None:
         cols, rows = shutil.get_terminal_size((45, 30))
@@ -547,6 +590,9 @@ class SidebarApp:
         item = self.items[self.selected_idx]
         target_offset = item["offset"]
         try:
+            if self.transcript is not None:
+                self.jump_in_claude(item)
+                return
             socket_call("pane.scroll", {"pane_id": self.target_pane_id, "offset_from_bottom": target_offset})
             if item.get("is_bottom"):
                 self.status_msg = "✓ Scrolled to live bottom"
@@ -562,19 +608,19 @@ class SidebarApp:
         elif kind == "down":
             if self.selected_idx < len(self.items) - 1:
                 self.selected_idx += 1
-                self.jump_to_selected()
+                self.pending_jump = True
         elif kind == "up":
             if self.selected_idx > 0:
                 self.selected_idx -= 1
-                self.jump_to_selected()
+                self.pending_jump = True
         elif kind == "home":
             self.selected_idx = 0
-            self.jump_to_selected()
+            self.pending_jump = True
         elif kind == "end":
             self.selected_idx = max(0, len(self.items) - 1)
-            self.jump_to_selected()
+            self.pending_jump = True
         elif kind == "jump":
-            self.jump_to_selected()
+            self.pending_jump = True
         elif kind == "refresh":
             self.refresh_data()
             self.status_msg = "✓ Refreshed questions"
@@ -587,7 +633,7 @@ class SidebarApp:
                 target_idx = self.scroll_top + clicked_row
                 if target_idx < len(self.items):
                     self.selected_idx = target_idx
-                    self.jump_to_selected()
+                    self.pending_jump = True
             # Clicking anywhere else (header, footer, border) does NOT close!
 
     def run(self) -> None:
@@ -618,10 +664,13 @@ class SidebarApp:
                     if not data:
                         break
                     events = parse_input_bytes(data)
+                    self.pending_jump = False
                     for ev in events:
                         self.handle_event(ev)
                         if self.should_quit:
                             break
+                    if self.pending_jump and not self.should_quit:
+                        self.jump_to_selected()
                     self.render()
                 else:
                     tick += 1

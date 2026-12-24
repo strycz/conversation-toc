@@ -1,6 +1,6 @@
 id = "conversation-toc"
 name = "Conversation TOC"
-version = "0.2.3"
+version = "0.2.4"
 min_herdr_version = "0.9.0"
 description = "Quick-jump Table of Contents & persistent side panel for AI coding agents"
 platforms = ["macos", "linux"]

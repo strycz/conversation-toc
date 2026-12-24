@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -9,6 +10,8 @@ import sys
 import tempfile
 from datetime import datetime
 from typing import Any
+
+import claude_code
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -135,7 +138,8 @@ def extract_prompts(ansi_lines: list[str]) -> list[dict[str, Any]]:
         m = FALLBACK_PROMPT_RE.match(plain)
         if m:
             text = m.group(1).strip()
-            if text:
+            # Claude Code's agent picker ("❯ ⏺ main") is not a question
+            if text and not text.startswith("⏺"):
                 prompts.append({"line_idx": idx, "text": text})
 
     return prompts
@@ -193,7 +197,110 @@ def compute_offset(line_idx: int, max_offset: int, total_lines: int) -> int:
     return max(0, min(max_offset, offset))
 
 
+def format_entry(num: int, text: str, is_cmd: bool, date_str: str, time_str: str) -> str:
+    """One aligned, coloured list row (the timestamp column is 19 characters wide)."""
+    summary = re.sub(r"\s+", " ", text).strip()
+    if len(summary) > 110:
+        summary = summary[:107] + "..."
+    badge = f"{C_NUM}#{num:02d}{C_RESET}"
+    if date_str and time_str:
+        ts_col = f"{C_DATE}{date_str}{C_RESET} {C_TIME}{time_str}{C_RESET}"
+    elif is_cmd:
+        ts_col = f"{C_MUTED}─── command ───────{C_RESET}"
+    else:
+        ts_col = f"{C_MUTED}   (no timestamp)  {C_RESET}"
+    if is_cmd:
+        return f"{badge}  {ts_col}  {C_CMD_BADGE}⚡{C_RESET}  {C_MUTED}{summary}{C_RESET}"
+    return f"{badge}  {ts_col}  {C_ICON}❯{C_RESET}  {C_TEXT}{summary}{C_RESET}"
+
+
+def bottom_entry() -> str:
+    return (
+        f"{C_BOTTOM_NUM} ↓ {C_RESET}  {C_BOT_LBL}[LIVE BOTTOM]{C_RESET}        "
+        f"{C_BOT_ICON}⇲{C_RESET}  {C_MUTED}Jump back to live conversation at bottom{C_RESET}"
+    )
+
+
+def run_fzf(entries: list[str], preview_cmd: str) -> str:
+    """Show the list; returns the selected line, or '' when cancelled."""
+    cmd = [
+        "fzf",
+        "--ansi",
+        "--delimiter=\t",
+        "--with-nth=3..",
+        "--layout=reverse",
+        "--border=rounded",
+        "--border-label= 📚 Conversation Table of Contents ",
+        "--border-label-pos=3",
+        "--prompt= 🔍 Filter > ",
+        "--header= [Enter] Jump to question   [Esc] Cancel\n",
+        "--color=dark",
+        "--color=border:#89b4fa,label:#89b4fa,header:#a6adc8,prompt:#f38ba8,pointer:#f5c2e7,hl:#fab387,hl+:#f9e2af",
+        "--preview",
+        preview_cmd,
+        "--preview-window=down:55%:wrap",
+        "--preview-label= 📖 Preview ",
+        "--preview-label-pos=3",
+    ]
+    proc = subprocess.run(cmd, input="\n".join(entries) + "\n", text=True, stdout=subprocess.PIPE)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return ""
+    return proc.stdout.splitlines()[0]
+
+
+def claude_popup(pane_id: str, path: str) -> int:
+    transcript = claude_code.Transcript(path)
+    transcript.update()
+    questions = transcript.questions
+    if not questions:
+        print("No questions in this Claude Code conversation yet.")
+        input("Press Enter to close...")
+        return 0
+    if not shutil.which("fzf"):
+        print("fzf is required for Conversation TOC popup (brew install fzf).", file=sys.stderr)
+        input("Press Enter to close...")
+        return 1
+
+    # Newest first: the latest questions are the ones Claude Code can still scroll to
+    entries = [f"-1\t0\t{bottom_entry()}"]
+    for i in range(len(questions) - 1, -1, -1):
+        q = questions[i]
+        entries.append(f"{i}\t0\t{format_entry(i + 1, q['text'], q['is_cmd'], q['date_str'], q['time_str'])}")
+    preview = f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(__file__))} --preview {shlex.quote(path)} {{1}}"
+    selected = run_fzf(entries, preview)
+    if not selected:
+        return 0
+
+    idx = int(selected.split("\t", 1)[0])
+    nav = claude_code.Navigator(pane_id, socket_call)
+    if idx < 0:
+        nav.go_bottom()
+        return 0
+    result = nav.go(questions, idx)
+    if result in ("unreachable", "no-mode"):
+        # Claude Code no longer shows turns from before a compaction: show the saved text here instead
+        if result == "unreachable":
+            nav.go_bottom()
+        pager = shutil.which("less")
+        text = f"[Not in Claude Code's view any more, shown from the saved transcript. q closes]\n\n{transcript.turn_text(idx)}\n"
+        if pager:
+            subprocess.run([pager, "-R"], input=text, text=True)
+        else:
+            print(text)
+            input("Press Enter to close...")
+    return 0
+
+
+def print_preview(path: str, idx: int) -> int:
+    transcript = claude_code.Transcript(path)
+    transcript.update()
+    print(transcript.turn_text(idx) if 0 <= idx < len(transcript.questions) else "Back to the prompt")
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) == 4 and sys.argv[1] == "--preview":
+        return print_preview(sys.argv[2], int(sys.argv[3]))
     herdr = os.environ.get("HERDR_BIN_PATH", "herdr")
     pane_id = resolve_target_pane_id()
     if not pane_id:
@@ -206,6 +313,12 @@ def main() -> int:
     max_offset = int(scroll.get("max_offset_from_bottom", 0))
     viewport_rows = int(scroll.get("viewport_rows", 40))
     total_rows = max(viewport_rows, max_offset + viewport_rows)
+
+    # Claude Code in fullscreen rendering: no scrollback in the pane, use its transcript instead
+    if max_offset == 0:
+        path = claude_code.find_transcript({**pane_info, "pane_id": pane_id}, herdr)
+        if path:
+            return claude_popup(pane_id, path)
 
     read_out = subprocess.check_output(
         [herdr, "pane", "read", pane_id, "--source", "recent", "--lines", str(total_rows), "--ansi"],
@@ -255,40 +368,9 @@ def main() -> int:
                         transcript_idx = j + 1
                         break
 
-            # Format the columns with alignment (timestamp column is 19 chars)
-            badge = f"{C_NUM}#{num:02d}{C_RESET}"
+            entries.append(f"{offset}\t{line_idx + 1}\t{format_entry(num, raw_text, is_cmd, date_str, time_str)}")
 
-            if date_str and time_str:
-                ts_col = f"{C_DATE}{date_str}{C_RESET} {C_TIME}{time_str}{C_RESET}"
-                icon = f"{C_ICON}❯{C_RESET}"
-                summary = re.sub(r"\s+", " ", raw_text).strip()
-                if len(summary) > 110:
-                    summary = summary[:107] + "..."
-                text_col = f"{C_TEXT}{summary}{C_RESET}"
-            elif is_cmd:
-                ts_col = f"{C_MUTED}─── command ───────{C_RESET}"
-                icon = f"{C_CMD_BADGE}⚡{C_RESET}"
-                text_col = f"{C_MUTED}{raw_text}{C_RESET}"
-            else:
-                ts_col = f"{C_MUTED}   (no timestamp)  {C_RESET}"
-                icon = f"{C_ICON}❯{C_RESET}"
-                summary = re.sub(r"\s+", " ", raw_text).strip()
-                if len(summary) > 110:
-                    summary = summary[:107] + "..."
-                text_col = f"{C_TEXT}{summary}{C_RESET}"
-
-            display = f"{badge}  {ts_col}  {icon}  {text_col}"
-            entries.append(f"{offset}\t{line_idx + 1}\t{display}")
-
-        # Add live bottom entry
-        bot_offset = 0
-        bot_line = len(ansi_lines)
-        bot_badge = f"{C_BOTTOM_NUM} ↓ {C_RESET}"
-        bot_ts = f"{C_BOT_LBL}[LIVE BOTTOM]{C_RESET}      "
-        bot_icon = f"{C_BOT_ICON}⇲{C_RESET}"
-        bot_text = f"{C_MUTED}Jump back to live conversation at bottom{C_RESET}"
-        bot_display = f"{bot_badge}  {bot_ts}  {bot_icon}  {bot_text}"
-        entries.append(f"{bot_offset}\t{bot_line}\t{bot_display}")
+        entries.append(f"0\t{len(ansi_lines)}\t{bottom_entry()}")
 
         preview_cmd = (
             "start={2}; "
@@ -296,37 +378,10 @@ def main() -> int:
             f"sed -n \"${{start}},${{end}}p\" {preview_file!r}"
         )
 
-        fzf_cmd = [
-            "fzf",
-            "--ansi",
-            "--delimiter=\t",
-            "--with-nth=3..",
-            "--layout=reverse",
-            "--border=rounded",
-            "--border-label= 📚 Conversation Table of Contents ",
-            "--border-label-pos=3",
-            "--prompt= 🔍 Filter > ",
-            "--header= [Enter] Jump to question   [Esc] Cancel\n",
-            "--color=dark",
-            "--color=border:#89b4fa,label:#89b4fa,header:#a6adc8,prompt:#f38ba8,pointer:#f5c2e7,hl:#fab387,hl+:#f9e2af",
-            "--preview",
-            preview_cmd,
-            "--preview-window=down:55%:wrap",
-            "--preview-label= 📖 Preview ",
-            "--preview-label-pos=3",
-        ]
-
-        proc = subprocess.run(
-            fzf_cmd,
-            input="\n".join(entries) + "\n",
-            text=True,
-            stdout=subprocess.PIPE,
-        )
-
-        if proc.returncode != 0 or not proc.stdout.strip():
+        selected = run_fzf(entries, preview_cmd)
+        if not selected:
             return 0
 
-        selected = proc.stdout.strip().splitlines()[0]
         target_offset = int(selected.split("\t", 1)[0])
         socket_call("pane.scroll", {"pane_id": pane_id, "offset_from_bottom": target_offset})
         return 0

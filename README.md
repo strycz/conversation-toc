@@ -2,7 +2,7 @@
 
 A Table of Contents plugin for [Herdr](https://herdr.dev) that lets you quickly navigate through past questions and responses in your AI coding agent conversations.
 
-🌐 **Live Demo & Landing Page**: [https://pskfshr.github.io/conversation-toc](https://pskfshr.github.io/conversation-toc)
+🌐 **Live Demo & Landing Page**: [https://strycz.github.io/conversation-toc](https://strycz.github.io/conversation-toc)
 
 Supports **Antigravity CLI (`agy`)**, **Claude Code**, **Codex**, and any CLI agent running in Herdr.
 
@@ -26,6 +26,12 @@ Supports **Antigravity CLI (`agy`)**, **Claude Code**, **Codex**, and any CLI ag
   - **Auto-updating**: Periodically refreshes in the background so newly asked questions appear automatically.
   - Press `q` inside the panel or press `prefix + Shift + T` again to toggle it closed.
 
+- 🖥️ **Claude Code fullscreen rendering**:
+  - Claude Code draws the conversation on the alternate screen, so the pane has no scrollback to read or scroll. The TOC reads the questions and timestamps from Claude Code's session transcript instead.
+  - Jumping opens Claude Code's transcript mode at the chosen question. Press `Ctrl+o` in the chat (or pick `[LIVE BOTTOM]`) to return to the prompt; a draft you were typing is kept.
+  - Questions from before the last compaction are no longer in Claude Code's view: the popup shows their saved text, the side panel says so.
+  - No Herdr integration hook is needed.
+
 - 🎨 **Catppuccin-aligned Color Coding**:
   - Color-coded badges (`#01`), warm timestamps, icons (`❯` for questions, `⚡` for commands), and high-contrast text.
 
@@ -36,7 +42,7 @@ Supports **Antigravity CLI (`agy`)**, **Claude Code**, **Codex**, and any CLI ag
 Install directly into Herdr from GitHub:
 
 ```bash
-herdr plugin install pskfshr/conversation-toc
+herdr plugin install strycz/conversation-toc
 ```
 
 ### Prerequisites
